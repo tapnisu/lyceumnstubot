@@ -1,144 +1,166 @@
-use chrono::{Duration, NaiveDate};
+use std::collections::BTreeMap;
+
+use chrono::{Datelike, Duration, NaiveDate};
 use itertools::Itertools;
 
-use super::response::NikaResponse;
+use super::response::{
+    ClassExchangeEntry, ClassScheduleEntry, NikaResponse, Schedule, TeachScheduleEntry,
+};
+
+const DATE_FORMAT: &str = "%d.%m.%Y";
 
 pub struct NikaFormatter {}
 
 impl NikaFormatter {
     pub fn format_class_schedule(nika: &NikaResponse, class_id: &str) -> String {
-        let beginning_date = {
-            let beginning = nika.periods.clone().first_entry().unwrap().get().b.clone();
-            NaiveDate::parse_from_str(&beginning, "%d.%m.%Y").unwrap()
-        };
-
-        let mut schedule: Vec<String> = nika
-            .class_schedule
-            .values()
-            .next()
-            .and_then(|classes| classes.get(class_id))
-            .into_iter()
-            .flatten()
-            .map(|(lesson_id, class_schedule_entry)| {
-                let groups = class_schedule_entry.s.len();
-                let lesson_number = lesson_id.parse::<i32>().unwrap() % 100;
-                let mut entries: Vec<String> = vec![];
-
-                for group_id in 0..groups {
-                    let important_data = if class_schedule_entry.r[group_id].is_empty()
-                        || class_schedule_entry.s[group_id].is_empty()
-                        || class_schedule_entry.t[group_id].is_empty()
-                    {
-                        "<b>нет занятий</b>".to_string()
-                    } else {
-                        let room = &nika.rooms[&class_schedule_entry.r[group_id]];
-                        let subject = &nika.subjects[&class_schedule_entry.s[group_id]];
-                        let teacher = &nika.teachers[&class_schedule_entry.t[group_id]];
-                        let lesson_times =
-                            nika.lesson_times.get(&lesson_number.to_string()).unwrap();
-
-                        format!(
-                            "{room}: {subject} | {teacher} <code>{}-{}</code>",
-                            lesson_times[0], lesson_times[1]
-                        )
-                    };
-
-                    let tag = if groups == 1 {
-                        format!("{lesson_number}.")
-                    } else {
-                        format!("{lesson_number}. <i>(Груп.{})</i>", group_id + 1)
-                    };
-
-                    entries.push(format!("{tag} {important_data}"));
-                }
-
-                (lesson_id, entries.join("\n"))
-            })
-            .chunk_by(|(lesson_id, _)| {
-                lesson_id.chars().nth(0).unwrap().to_digit(10).unwrap() as usize
-            })
-            .into_iter()
-            .map(|(day_id, group)| {
-                let date = beginning_date + Duration::days(day_id.try_into().unwrap());
-
-                format!(
-                    "<b>{} / {}:</b>\n{}",
-                    nika.day_names[day_id - 1],
-                    date.format("%d.%m.%Y"),
-                    group.map(|(_, text_entry)| text_entry).join("\n")
-                )
-            })
-            .collect();
-
-        let class_name = nika.classes.get(class_id).unwrap();
-        schedule.insert(0, format!("<i>Расписание для {class_name}:</i>"));
-        schedule.join("\n\n")
+        format_week(
+            nika,
+            class_id,
+            &nika.classes[class_id],
+            &nika.class_schedule,
+            &nika.class_exchange,
+            |change, original| match change {
+                ClassExchangeEntry::ClassScheduleEntry(entry) => Some(entry),
+                ClassExchangeEntry::ClassExchangeOnlyS(marker) if marker.s == "F" => None,
+                ClassExchangeEntry::ClassExchangeOnlyS(_) => original,
+            },
+            format_class_lesson,
+        )
     }
 
     pub fn format_teacher_schedule(nika: &NikaResponse, teacher_id: &str) -> String {
-        let beginning_date = {
-            let beginning = nika.periods.clone().first_entry().unwrap().get().b.clone();
-            NaiveDate::parse_from_str(&beginning, "%d.%m.%Y").unwrap()
-        };
+        format_week(
+            nika,
+            teacher_id,
+            &nika.teachers[teacher_id],
+            &nika.teach_schedule,
+            &nika.teach_exchange,
+            |change, _| (change.s != "F").then_some(change),
+            format_teacher_lesson,
+        )
+    }
+}
 
-        let mut schedule: Vec<String> = nika
-            .teach_schedule
-            .values()
-            .next()
-            .and_then(|teachers| teachers.get(teacher_id))
+fn format_week<'a, T, E>(
+    nika: &NikaResponse,
+    id: &str,
+    name: &str,
+    schedule: &'a Schedule<T>,
+    exchanges: &'a Schedule<E>,
+    replacement: impl Fn(&'a E, Option<&'a T>) -> Option<&'a T>,
+    format_lesson: fn(&NikaResponse, u32, &T) -> Option<String>,
+) -> String {
+    let mut result = vec![format!("<i>Расписание для {name}:</i>")];
+    let (period_id, period) = nika.periods.first_key_value().unwrap();
+    let start = NaiveDate::parse_from_str(&period.b, DATE_FORMAT).unwrap();
+    let end = NaiveDate::parse_from_str(&period.e, DATE_FORMAT).ok();
+    let regular = schedule.get(period_id).and_then(|entries| entries.get(id));
+
+    for offset in 0..7 {
+        let date = start + Duration::days(offset);
+        if end.is_some_and(|end| date > end) {
+            break;
+        }
+        let day = date.weekday().number_from_monday();
+        let Some(day_name) = nika.day_names.get(day as usize - 1) else {
+            continue;
+        };
+        let date = date.format(DATE_FORMAT).to_string();
+
+        // Regular slots use weekday * 100 + lesson. Exchanges use date and lesson.
+        let mut lessons: BTreeMap<_, _> = regular
             .into_iter()
             .flatten()
-            .filter(|(_, teacher_schedule_entry)| teacher_schedule_entry.s != "M")
-            .map(|(lesson_id, teacher_schedule_entry)| {
-                let subject = &nika.subjects[&teacher_schedule_entry.s];
-                let lesson_number = lesson_id.parse::<i32>().unwrap() % 100;
-                let lesson_times = nika.lesson_times.get(&lesson_number.to_string()).unwrap();
-
-                let room = teacher_schedule_entry
-                    .r
-                    .clone()
-                    .map_or("-".to_string(), |room_id| nika.rooms[&room_id].clone());
-
-                let classes =
-                    teacher_schedule_entry
-                        .c
-                        .clone()
-                        .map_or("-".to_string(), |class_ids| {
-                            class_ids
-                                .into_iter()
-                                .map(|class_id| nika.classes[&class_id].clone())
-                                .join(", ")
-                        });
-
-                let important_data = format!(
-                    "{room}: {subject} | {classes} <code>{}-{}</code>",
-                    lesson_times[0], lesson_times[1]
-                );
-
-                let entry = format!("{lesson_number}. {important_data}");
-
-                (lesson_id.clone(), entry)
-            })
-            .chunk_by(|(lesson_id, _)| {
-                lesson_id.chars().nth(0).unwrap().to_digit(10).unwrap() as usize
-            })
-            .into_iter()
-            .map(|(day_id, group)| {
-                let date = beginning_date + Duration::days(day_id.try_into().unwrap());
-
-                format!(
-                    "<b>{} / {}:</b>\n{}",
-                    nika.day_names[day_id - 1],
-                    date.format("%d.%m.%Y"),
-                    group.map(|(_, text_entry)| text_entry).join("\n")
-                )
+            .filter_map(|(id, entry)| {
+                let id = id.parse::<u32>().ok()?;
+                (id / 100 == day).then_some((id % 100, Some(entry)))
             })
             .collect();
 
-        let class_name = nika.teachers.get(teacher_id).unwrap();
-        schedule.insert(0, format!("<i>Расписание для {class_name}:</i>"));
-        schedule.join("\n\n")
+        if let Some(changes) = exchanges.get(id).and_then(|days| days.get(&date)) {
+            for (number, exchange) in changes {
+                let Ok(number) = number.parse() else { continue };
+                let original = lessons.get(&number).copied().flatten();
+                let entry = replacement(exchange, original);
+                // Only show cancellations for lessons that were scheduled.
+                if entry.is_some() || original.is_some() {
+                    lessons.insert(number, entry);
+                }
+            }
+        }
+
+        let lines = lessons
+            .into_iter()
+            .filter_map(|(number, entry)| match entry {
+                Some(entry) => format_lesson(nika, number, entry),
+                None => Some(format!("{number}. <b>{}</b>", nika.lesson_canceled_str)),
+            })
+            .join("\n");
+        if !lines.is_empty() {
+            result.push(format!("<b>{day_name} / {date}:</b>\n{lines}"));
+        }
     }
+    result.join("\n\n")
+}
+
+fn format_class_lesson(
+    nika: &NikaResponse,
+    number: u32,
+    entry: &ClassScheduleEntry,
+) -> Option<String> {
+    let mut entries = Vec::new();
+    for (i, subject_id) in entry.s.iter().enumerate() {
+        let tag = if entry.s.len() == 1 {
+            format!("{number}.")
+        } else {
+            format!("{number}. <i>(Груп.{})</i>", i + 1)
+        };
+        let details = if subject_id == "F" {
+            format!("<b>{}</b>", nika.lesson_canceled_str)
+        } else if subject_id.is_empty()
+            || entry.t.get(i).is_none_or(String::is_empty)
+            || entry.r.get(i).is_none_or(String::is_empty)
+        {
+            "<b>нет занятий</b>".to_string()
+        } else {
+            let room = nika.rooms.get(&entry.r[i])?;
+            let subject = nika.subjects.get(subject_id)?;
+            let teacher = nika.teachers.get(&entry.t[i])?;
+            let times = nika.lesson_times.get(&number.to_string())?;
+            format!(
+                "{room}: {subject} | {teacher} <code>{}-{}</code>",
+                times[0], times[1]
+            )
+        };
+        entries.push(format!("{tag} {details}"));
+    }
+    Some(entries.join("\n"))
+}
+
+fn format_teacher_lesson(
+    nika: &NikaResponse,
+    number: u32,
+    entry: &TeachScheduleEntry,
+) -> Option<String> {
+    if entry.s == "M" {
+        return None;
+    }
+    let subject = nika.subjects.get(&entry.s)?;
+    let times = nika.lesson_times.get(&number.to_string())?;
+    let room = entry
+        .r
+        .as_ref()
+        .and_then(|id| nika.rooms.get(id))
+        .map_or("-", String::as_str);
+    let classes = entry.c.as_ref().map_or_else(
+        || "-".to_string(),
+        |ids| ids.iter().filter_map(|id| nika.classes.get(id)).join(", "),
+    );
+
+    Some(format!(
+        "{number}. {room}: {subject} | {classes} <code>{}-{}</code>",
+        times[0], times[1]
+    ))
 }
 
 #[cfg(test)]

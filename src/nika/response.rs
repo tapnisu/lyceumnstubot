@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
+pub type Schedule<T> = BTreeMap<String, BTreeMap<String, BTreeMap<String, T>>>;
+
 #[derive(Default, Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all(deserialize = "SCREAMING_SNAKE_CASE"))]
 pub struct NikaResponse {
@@ -76,10 +78,10 @@ pub struct NikaResponse {
     pub classgroups: BTreeMap<String, String>,
     pub periods: BTreeMap<String, Period>,
     pub lesson_times: BTreeMap<String, Vec<String>>,
-    pub class_schedule: BTreeMap<String, BTreeMap<String, BTreeMap<String, ClassScheduleEntry>>>,
-    pub class_exchange: BTreeMap<String, BTreeMap<String, BTreeMap<String, ClassExchangeEntry>>>,
-    pub teach_schedule: BTreeMap<String, BTreeMap<String, BTreeMap<String, TeachScheduleEntry>>>,
-    pub teach_exchange: BTreeMap<String, BTreeMap<String, BTreeMap<String, TeachExchangeEntry>>>,
+    pub class_schedule: Schedule<ClassScheduleEntry>,
+    pub class_exchange: Schedule<ClassExchangeEntry>,
+    pub teach_schedule: Schedule<TeachScheduleEntry>,
+    pub teach_exchange: Schedule<TeachExchangeEntry>,
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -155,7 +157,4 @@ pub struct TeachScheduleEntry {
     pub r: Option<String>,
 }
 
-#[derive(Default, Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct TeachExchangeEntry {
-    pub s: String,
-}
+pub type TeachExchangeEntry = TeachScheduleEntry;
